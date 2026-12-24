@@ -129,8 +129,8 @@ jobs:
           local = {p.stem for p in files} | {part for p in files for part in p.parts[:-1]}
           ignore = set(sys.stdlib_module_names) | local | {"android", "jnius"}
           rename = {"PIL": "pillow", "cv2": "opencv", "bs4": "beautifulsoup4",
-                    "yaml": "pyyaml", "Crypto": "pycryptodome", "sklearn": "scikit-learn",
-                    "dateutil": "python-dateutil"}
+                    "bidi": "python-bidi==0.4.2", "yaml": "pyyaml", "Crypto": "pycryptodome",
+                    "sklearn": "scikit-learn", "dateutil": "python-dateutil"}
 
           manual = os.getenv("REQS", "").strip()
           if manual:
