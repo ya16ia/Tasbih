@@ -1,0 +1,225 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "اسم التطبيق (فارغ = اسم المستودع)"
+        required: false
+      entry:
+        description: "ملف التشغيل (فارغ = اكتشاف تلقائي)"
+        required: false
+      requirements:
+        description: "المكتبات مفصولة بفاصلة (فارغ = اكتشاف تلقائي)"
+        required: false
+      orientation:
+        description: "اتجاه الشاشة"
+        type: choice
+        options: [portrait, landscape]
+        default: portrait
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show project files
+        run: ls -la
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git zip unzip autoconf automake libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev \
+            cmake libffi-dev libssl-dev build-essential ccache libltdl-dev
+
+      - name: Install Android SDK and NDK
+        run: |
+          export SDK=$HOME/android-sdk
+          mkdir -p $SDK/cmdline-tools
+          cd $SDK/cmdline-tools
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O cmd.zip
+          unzip -q cmd.zip
+          mv cmdline-tools latest
+          rm cmd.zip
+          yes | $SDK/cmdline-tools/latest/bin/sdkmanager --sdk_root=$SDK --licenses > /dev/null || true
+          $SDK/cmdline-tools/latest/bin/sdkmanager --sdk_root=$SDK \
+            "platform-tools" "platforms;android-33" "build-tools;34.0.0" "ndk;25.1.8937393"
+          mkdir -p $SDK/tools/bin
+          ln -sf $SDK/cmdline-tools/latest/bin/sdkmanager $SDK/tools/bin/sdkmanager
+          ln -sf $SDK/cmdline-tools/latest/bin/avdmanager $SDK/tools/bin/avdmanager
+
+      - name: Install Buildozer
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade buildozer "cython<3.0" virtualenv
+
+      - name: Prepare project and buildozer.spec
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          ENTRY: ${{ inputs.entry }}
+          REQS: ${{ inputs.requirements }}
+          ORIENTATION: ${{ inputs.orientation }}
+        run: |
+          python - <<'PY'
+          import ast, os, re, shutil, sys
+          from pathlib import Path
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          skip = {".git", ".github", ".buildozer", "bin", "venv", ".venv", "tests", "__pycache__"}
+          files = [p for p in Path(".").rglob("*.py") if not skip & set(p.parts)]
+
+          # ---- ملف التشغيل ----
+          entry = os.getenv("ENTRY", "").strip()
+          if not entry:
+              for name in ("main.py", "main", "app.py", "game.py", "run.py"):
+                  if Path(name).is_file():
+                      entry = name
+                      break
+          if not entry:
+              root = [p for p in Path(".").glob("*.py") if p.name != "setup.py"]
+              if len(root) == 1:
+                  entry = str(root[0])
+          if not entry or not Path(entry).is_file():
+              fail("لم أعرف ملف التشغيل. سمّه main.py أو اكتب اسمه في خانة entry")
+          if Path(entry).parent != Path("."):
+              fail("ملف التشغيل يجب أن يكون في جذر المشروع")
+          if entry != "main.py":
+              shutil.copy(entry, "main.py")
+          files.append(Path("main.py"))
+
+          # ---- المكتبات ----
+          imports = set()
+          for f in files:
+              try:
+                  tree = ast.parse(f.read_text(encoding="utf-8-sig"))
+              except (SyntaxError, UnicodeDecodeError) as e:
+                  fail(f"خطأ في الملف {f}: {e}")
+              for n in ast.walk(tree):
+                  if isinstance(n, ast.Import):
+                      imports.update(a.name.split(".")[0] for a in n.names)
+                  elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                      imports.add(n.module.split(".")[0])
+
+          bad = imports & {"tkinter", "turtle", "PyQt5", "PyQt6", "PySide2", "PySide6", "wx"}
+          if bad:
+              fail(f"هذه الواجهات لا تعمل على أندرويد بهذه الطريقة: {', '.join(sorted(bad))}. استعمل Kivy أو Pygame")
+
+          local = {p.stem for p in files} | {part for p in files for part in p.parts[:-1]}
+          ignore = set(sys.stdlib_module_names) | local | {"android", "jnius"}
+          rename = {"PIL": "pillow", "cv2": "opencv", "bs4": "beautifulsoup4",
+                    "yaml": "pyyaml", "Crypto": "pycryptodome", "sklearn": "scikit-learn",
+                    "dateutil": "python-dateutil"}
+
+          manual = os.getenv("REQS", "").strip()
+          if manual:
+              reqs = [r.strip() for r in manual.split(",") if r.strip()]
+          elif Path("requirements.txt").is_file():
+              reqs = []
+              for line in Path("requirements.txt").read_text(encoding="utf-8-sig").splitlines():
+                  line = line.split("#")[0].split(";")[0].strip()
+                  if not line or line.startswith("-"):
+                      continue
+                  if "==" not in line:
+                      line = re.split(r"[<>=~!\[ ]", line)[0]
+                  reqs.append(line)
+          else:
+              reqs = sorted(rename.get(m, m) for m in imports - ignore)
+
+          names = {r.split("==")[0].lower() for r in reqs}
+          extra = []
+          if "requests" in names:
+              extra += ["urllib3", "idna", "certifi", "chardet", "charset-normalizer"]
+          if "kivymd" in names:
+              extra += ["kivy", "pillow"]
+          if "beautifulsoup4" in names:
+              extra += ["soupsieve"]
+          reqs += [e for e in extra if e not in names]
+          reqs = ["python3"] + [r for r in dict.fromkeys(reqs) if r != "python3"]
+
+          # ---- الإعدادات ----
+          repo = os.environ["GITHUB_REPOSITORY"].split("/")[-1]
+          title = os.getenv("APP_NAME", "").strip() or repo
+          package = re.sub(r"[^a-z0-9]", "", repo.lower())
+          if not package or not package[0].isalpha():
+              package = "app" + package
+          sdk = os.path.expanduser("~/android-sdk")
+
+          spec = f"""[app]
+          title = {title.replace('%', '%%')}
+          package.name = {package}
+          package.domain = org.pyapp
+          source.dir = .
+          source.include_exts = py,kv,png,jpg,jpeg,gif,webp,atlas,ogg,wav,mp3,mp4,ttf,otf,json,txt,csv,db,xml,html,css,js
+          source.exclude_dirs = .git,.github,.buildozer,bin,venv,.venv,tests,__pycache__
+          version = 0.1
+          requirements = {",".join(reqs)}
+          orientation = {os.getenv("ORIENTATION") or "portrait"}
+          fullscreen = 1
+          android.permissions = INTERNET
+          android.api = 33
+          android.minapi = 21
+          android.ndk = 25b
+          android.sdk_path = {sdk}
+          android.ndk_path = {sdk}/ndk/25.1.8937393
+          android.archs = arm64-v8a
+          android.accept_sdk_license = True
+          p4a.branch = v2023.09.16
+          p4a.bootstrap = sdl2
+          """
+          if Path("icon.png").is_file():
+              spec += "icon.filename = icon.png\n"
+          spec += "\n[buildozer]\nlog_level = 2\nwarn_on_root = 1\n"
+
+          Path("buildozer.spec").write_text(spec, encoding="utf-8")
+          print(spec)
+          PY
+
+      - name: Build APK
+        run: |
+          set +e
+          buildozer -v android debug 2>&1 | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          if [ $STATUS -ne 0 ]; then
+            TAIL=$(tail -300 build.log | grep -v -E '^#     [A-Za-z_0-9]+ = ' | tail -45 | cut -c1-220 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=سبب الفشل::${TAIL}"
+          fi
+          exit $STATUS
+
+      - name: Verify APK was created
+        run: test -n "$(find bin -maxdepth 1 -type f -name '*.apk' -print -quit)"
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-apk
+          path: bin/*.apk
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
