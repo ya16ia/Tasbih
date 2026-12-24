@@ -1,0 +1,3 @@
+kivy
+arabic-reshaper
+python-bidi==0.4.2
