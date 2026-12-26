@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-مسبحتي - تطبيق تسبيح (Kivy): يعمل على أندرويد وعلى الكمبيوتر.
 
-الكمبيوتر:  pip install kivy arabic-reshaper python-bidi==0.4.2   ثم   python main.py
-أندرويد:    يُبنى تلقائياً من GitHub Actions (انظر README.md)
-"""
 import json
 import math
 import os
